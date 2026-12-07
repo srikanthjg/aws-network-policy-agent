@@ -1009,6 +1009,15 @@ func (l *bpfClient) AttacheBPFProbes(pod types.NamespacedName, podIdentifier str
 		}
 	}
 
+	// A fresh program has no pod_state entry and drops every packet, so seed the
+	// mode's default state before any attach puts it on a veth.
+	for _, direction := range loadedDirections {
+		if err = l.seedPodStateLocked(podIdentifier, direction); err != nil {
+			log().Errorf("Failed to seed the %s pod_state for pod: %s in namespace %s error: %v", direction, pod.Name, pod.Namespace, err)
+			return false, err
+		}
+	}
+
 	for index, hostVethName := range hostVethNames {
 		log().Infof("AttacheBPFProbes for pod %s in namespace %s with hostVethName %s at interface %d", pod.Name, pod.Namespace, hostVethName, index)
 
@@ -1052,6 +1061,29 @@ func (l *bpfClient) AttacheBPFProbes(pod types.NamespacedName, podIdentifier str
 		currentPodSet.(map[string]struct{})[podNamespacedName] = struct{}{}
 	}
 	return firstPodInPodIdentifier, nil
+}
+
+// seedPodStateLocked writes the default pod_state for a freshly loaded program:
+// DEFAULT_DENY in strict mode, DEFAULT_ALLOW otherwise, and DEFAULT_ALLOW for the
+// cluster policy tier, as ReAttachEbpfProbes does. Callers must hold the podIdentifier lock.
+func (l *bpfClient) seedPodStateLocked(podIdentifier string, direction string) error {
+	value, ok := l.policyEndpointeBPFContext.Load(podIdentifier)
+	if !ok {
+		return fmt.Errorf("no bpf context registered for pod %s", podIdentifier)
+	}
+	peBPFContext := value.(BPFContext)
+	podStateMap := peBPFContext.ingressPgmInfo.Maps[utils.TC_INGRESS_POD_STATE_MAP]
+	if direction == "egress" {
+		podStateMap = peBPFContext.egressPgmInfo.Maps[utils.TC_EGRESS_POD_STATE_MAP]
+	}
+	state := DEFAULT_ALLOW
+	if utils.IsStrictMode(l.networkPolicyMode) {
+		state = DEFAULT_DENY
+	}
+	if err := createPodStateEntry(&podStateMap, POD_STATE_MAP_KEY, state); err != nil {
+		return err
+	}
+	return createPodStateEntry(&podStateMap, CLUSTER_POLICY_POD_STATE_MAP_KEY, DEFAULT_ALLOW)
 }
 
 // ensureBPFProgram loads podIdentifier's program for direction unless its context
@@ -1448,6 +1480,10 @@ func (l *bpfClient) unloadBPFProgram(podIdentifier string, direction string) {
 
 // Overridden in tests.
 var (
+	createPodStateEntry = func(m *goebpfmaps.BpfMap, key int, state int) error {
+		keyval, value := uint32(key), pod_state{state: uint8(state)}
+		return m.CreateMapEntry(uintptr(unsafe.Pointer(&keyval)), uintptr(unsafe.Pointer(&value)))
+	}
 	unpinProgram = (*goebpfprogs.BpfProgram).UnPinProg
 	unpinMap     = (*goebpfmaps.BpfMap).UnPinMap
 )

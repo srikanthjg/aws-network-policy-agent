@@ -1221,6 +1221,29 @@ func TestCleanupDeletedPodsIfNeeded(t *testing.T) {
 // newRaceTestBpfClient returns a bpfClient wired for exercising per-podIdentifier
 // state without a kernel. Shadow maps are pre-seeded with the entries an empty
 // rule set computes to, so BulkRefresh never issues a map syscall.
+// The tests load programs with fake map FDs, so seeding records instead of writing.
+func TestMain(m *testing.M) {
+	createPodStateEntry = func(*goebpfmaps.BpfMap, int, int) error { return nil }
+	os.Exit(m.Run())
+}
+
+type seedCall struct{ mapFD, key, state int }
+
+func recordSeeds(t *testing.T, errAt int) *[]seedCall {
+	t.Helper()
+	var calls []seedCall
+	orig := createPodStateEntry
+	t.Cleanup(func() { createPodStateEntry = orig })
+	createPodStateEntry = func(m *goebpfmaps.BpfMap, key int, state int) error {
+		calls = append(calls, seedCall{int(m.MapFD), key, state})
+		if errAt > 0 && len(calls) == errAt {
+			return errors.New("seed failed")
+		}
+		return nil
+	}
+	return &calls
+}
+
 func newRaceTestBpfClient(t *testing.T) (*bpfClient, map[string][]byte) {
 	t.Helper()
 	fwRuleProcessor := fwrp.NewFirewallRuleProcessor("10.1.1.1", "/32", false)
@@ -2567,6 +2590,71 @@ func TestBpfClient_AttacheBPFProbes_RetryAfterEgressAttachFailureReusesIngress(t
 	require.True(t, ok)
 	assert.Equal(t, ingressProgFD, value.(BPFContext).ingressPgmInfo.Program.ProgFD)
 	assert.Equal(t, retryEgressProgFD, value.(BPFContext).egressPgmInfo.Program.ProgFD)
+}
+
+// A fresh program gets the mode's default pod_state before it reaches a veth, so it
+// never runs with an empty map. Strict mode seeds DEFAULT_DENY and never allows.
+func TestBpfClient_AttacheBPFProbes_SeedsPodStateBeforeAttach(t *testing.T) {
+	tests := []struct {
+		name         string
+		mode         string
+		seedErrAt    int
+		wantState    int
+		wantAttaches int
+		wantErr      bool
+	}{
+		{name: "standard mode seeds DEFAULT_ALLOW", mode: "standard", wantState: DEFAULT_ALLOW, wantAttaches: 2},
+		{name: "strict mode seeds DEFAULT_DENY", mode: "strict", wantState: DEFAULT_DENY, wantAttaches: 2},
+		{name: "a failed seed attaches nothing and unloads", mode: "strict", seedErrAt: 3, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, _ := newRaceTestBpfClient(t)
+			client.networkPolicyMode = tt.mode
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+			bpffs := recordBPFFS(t)
+			seeds := recordSeeds(t, tt.seedErrAt)
+			stubHostVeth(t)
+
+			pod := types.NamespacedName{Name: "srv-x1", Namespace: "ns"}
+			podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+			ingressLoad, ingressProgFD := loadedProgram(t, podIdentifier, "ingress")
+			egressLoad, egressProgFD := loadedProgram(t, podIdentifier, "egress")
+			mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+			gomock.InOrder(
+				mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(ingressLoad, nil, nil),
+				mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(egressLoad, nil, nil),
+			)
+			seedsAtAttach := []int{}
+			mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+			if tt.wantAttaches > 0 {
+				mockTCClient.EXPECT().TCEgressReplace("mockedveth0", ingressProgFD, gomock.Any()).
+					DoAndReturn(func(string, int, string) error { seedsAtAttach = append(seedsAtAttach, len(*seeds)); return nil })
+				mockTCClient.EXPECT().TCIngressReplace("mockedveth0", egressProgFD, gomock.Any()).
+					DoAndReturn(func(string, int, string) error { seedsAtAttach = append(seedsAtAttach, len(*seeds)); return nil })
+			}
+			client.bpfSDKClient = mockSDKClient
+			client.bpfTCClient = mockTCClient
+
+			_, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
+			if tt.wantErr {
+				assert.ErrorContains(t, err, "seed failed")
+				assert.False(t, client.HasBPFContext(podIdentifier))
+				assertNotRegistered(t, client, pod)
+				assert.Equal(t, concat(unloadPins(podIdentifier, "ingress"), unloadPins(podIdentifier, "egress")), bpffs.unpinned)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, []int{4, 4}, seedsAtAttach, "both directions are seeded before the first attach")
+			var got [][2]int
+			for _, c := range *seeds {
+				got = append(got, [2]int{c.key, c.state})
+			}
+			want := [][2]int{{POD_STATE_MAP_KEY, tt.wantState}, {CLUSTER_POLICY_POD_STATE_MAP_KEY, DEFAULT_ALLOW}}
+			assert.Equal(t, append(append([][2]int{}, want...), want...), got)
+		})
+	}
 }
 
 func TestBpfClient_ReAttachEbpfProbes_FailedAttachUnloads(t *testing.T) {
