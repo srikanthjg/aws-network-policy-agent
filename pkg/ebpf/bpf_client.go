@@ -953,11 +953,16 @@ func (l *bpfClient) AttacheBPFProbes(pod types.NamespacedName, podIdentifier str
 
 	// Unload the programs this call loaded if the attach fails, so their pins
 	// don't outlive the pod. Programs loaded earlier may be in use by other pods.
+	// A direction already attached to a veth keeps its program: unloading it would
+	// leave the filter running a program the agent can no longer reach.
 	var loadedDirections []string
+	attachedDirections := map[string]bool{}
 	defer func() {
 		if err != nil {
 			for _, direction := range loadedDirections {
-				l.unloadBPFProgram(podIdentifier, direction)
+				if !attachedDirections[direction] {
+					l.unloadBPFProgram(podIdentifier, direction)
+				}
 			}
 		}
 	}()
@@ -1017,6 +1022,7 @@ func (l *bpfClient) AttacheBPFProbes(pod types.NamespacedName, podIdentifier str
 				sdkAPIErr.WithLabelValues("attachIngressBPFProbe").Inc()
 				return false, err
 			}
+			attachedDirections["ingress"] = true
 			log().Infof("Successfully attached Ingress TC probe for pod: %s in namespace %s at interface %d", pod.Name, pod.Namespace, index)
 		}
 
@@ -1030,6 +1036,7 @@ func (l *bpfClient) AttacheBPFProbes(pod types.NamespacedName, podIdentifier str
 				sdkAPIErr.WithLabelValues("attachEgressBPFProbe").Inc()
 				return false, err
 			}
+			attachedDirections["egress"] = true
 			log().Infof("Successfully attached Egress TC probe for pod: %s in namespace %s at interface %d", pod.Name, pod.Namespace, index)
 		}
 	}

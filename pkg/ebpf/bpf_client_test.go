@@ -2099,7 +2099,7 @@ func TestBpfClient_AttacheBPFProbes_EgressLoadFailureUnloadsIngress(t *testing.T
 	assertNotRegistered(t, client, pod)
 }
 
-func TestBpfClient_AttacheBPFProbes_EgressAttachFailureUnloadsBoth(t *testing.T) {
+func TestBpfClient_AttacheBPFProbes_EgressAttachFailureKeepsAttachedIngress(t *testing.T) {
 	client, _ := newRaceTestBpfClient(t)
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -2123,9 +2123,8 @@ func TestBpfClient_AttacheBPFProbes_EgressAttachFailureUnloadsBoth(t *testing.T)
 
 	_, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, false)
 	assert.ErrorContains(t, err, "Link not found")
-	assert.False(t, client.HasBPFContext(podIdentifier))
-	assert.Equal(t, concat(unloadPins(podIdentifier, "ingress"), unloadPins(podIdentifier, "egress")), bpffs.unpinned)
-	assertUnpinnedMapFDs(t, bpffs, podIdentifier, "ingress")
+	assert.True(t, client.HasBPFContext(podIdentifier), "the attached ingress program must keep its pins")
+	assert.Equal(t, unloadPins(podIdentifier, "egress"), bpffs.unpinned)
 	assertUnpinnedMapFDs(t, bpffs, podIdentifier, "egress")
 	assertNotRegistered(t, client, pod)
 }
@@ -2220,12 +2219,15 @@ func TestBpfClient_AttacheBPFProbes_ReplaceFailureUnloads(t *testing.T) {
 				mockTCClient.EXPECT().TCIngressReplace("mockedveth0", egressProgFD, gomock.Any()).Return(errors.New("replace failed"))
 			}
 			wantUnpinned := concat(unloadPins(podIdentifier, "ingress"), unloadPins(podIdentifier, "egress"))
+			if direction == "egress" {
+				wantUnpinned = unloadPins(podIdentifier, "egress")
+			}
 			client.bpfSDKClient = mockSDKClient
 			client.bpfTCClient = mockTCClient
 
 			_, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
 			assert.ErrorContains(t, err, "replace failed")
-			assert.False(t, client.HasBPFContext(podIdentifier))
+			assert.Equal(t, direction == "egress", client.HasBPFContext(podIdentifier))
 			assert.Equal(t, wantUnpinned, bpffs.unpinned)
 			assertNotRegistered(t, client, pod)
 		})
@@ -2525,6 +2527,48 @@ func TestBpfClient_AttacheBPFProbes_RetryAfterFailedAttachLoadsAgain(t *testing.
 	assert.True(t, registered)
 }
 
+// After the egress attach fails, the retry reuses the ingress program still on the
+// veth and loads only egress, so the hook never runs a program the agent lost.
+func TestBpfClient_AttacheBPFProbes_RetryAfterEgressAttachFailureReusesIngress(t *testing.T) {
+	client, _ := newRaceTestBpfClient(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	bpffs := recordBPFFS(t)
+	stubHostVeth(t)
+
+	pod := types.NamespacedName{Name: "srv-x1", Namespace: "ns"}
+	podIdentifier := utils.GetPodIdentifier(pod.Name, pod.Namespace)
+	ingressLoad, ingressProgFD := loadedProgram(t, podIdentifier, "ingress")
+	egressLoad, egressProgFD := loadedProgram(t, podIdentifier, "egress")
+	retryEgressLoad, retryEgressProgFD := loadedProgram(t, podIdentifier, "egress")
+	mockSDKClient := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+	gomock.InOrder(
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(ingressLoad, nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(egressLoad, nil, nil),
+		mockSDKClient.EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(retryEgressLoad, nil, nil),
+	)
+	mockTCClient := mock_tc.NewMockBpfTc(ctrl)
+	gomock.InOrder(
+		mockTCClient.EXPECT().TCEgressReplace("mockedveth0", ingressProgFD, gomock.Any()).Return(nil),
+		mockTCClient.EXPECT().TCIngressReplace("mockedveth0", egressProgFD, gomock.Any()).Return(errors.New("invalid argument")),
+		mockTCClient.EXPECT().TCEgressReplace("mockedveth0", ingressProgFD, gomock.Any()).Return(nil),
+		mockTCClient.EXPECT().TCIngressReplace("mockedveth0", retryEgressProgFD, gomock.Any()).Return(nil),
+	)
+	client.bpfSDKClient = mockSDKClient
+	client.bpfTCClient = mockTCClient
+
+	_, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
+	require.ErrorContains(t, err, "invalid argument")
+	first, err := client.AttacheBPFProbes(pod, podIdentifier, INTERFACE_COUNT_DEFAULT, true)
+	require.NoError(t, err)
+	assert.True(t, first, "egress was loaded fresh, so the caller must program the maps")
+	assert.Equal(t, unloadPins(podIdentifier, "egress"), bpffs.unpinned, "only the failed egress program is unpinned")
+	value, ok := client.policyEndpointeBPFContext.Load(podIdentifier)
+	require.True(t, ok)
+	assert.Equal(t, ingressProgFD, value.(BPFContext).ingressPgmInfo.Program.ProgFD)
+	assert.Equal(t, retryEgressProgFD, value.(BPFContext).egressPgmInfo.Program.ProgFD)
+}
+
 func TestBpfClient_ReAttachEbpfProbes_FailedAttachUnloads(t *testing.T) {
 	for _, direction := range []string{"ingress", "egress"} {
 		t.Run(direction, func(t *testing.T) {
@@ -2591,7 +2635,7 @@ func TestBpfClient_loadBPFProgram_FailureKeepsPins(t *testing.T) {
 	}
 }
 
-func TestBpfClient_AttacheBPFProbes_SecondInterfaceAttachFailureUnloads(t *testing.T) {
+func TestBpfClient_AttacheBPFProbes_SecondInterfaceAttachFailureKeepsAttachedPrograms(t *testing.T) {
 	client, _ := newRaceTestBpfClient(t)
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -2620,8 +2664,8 @@ func TestBpfClient_AttacheBPFProbes_SecondInterfaceAttachFailureUnloads(t *testi
 
 	_, err := client.AttacheBPFProbes(pod, podIdentifier, 2, true)
 	assert.ErrorContains(t, err, "Link not found")
-	assert.False(t, client.HasBPFContext(podIdentifier))
-	assert.Equal(t, concat(unloadPins(podIdentifier, "ingress"), unloadPins(podIdentifier, "egress")), bpffs.unpinned)
+	assert.True(t, client.HasBPFContext(podIdentifier), "interface 0 still runs both programs")
+	assert.Empty(t, bpffs.unpinned)
 	assertNotRegistered(t, client, pod)
 }
 
