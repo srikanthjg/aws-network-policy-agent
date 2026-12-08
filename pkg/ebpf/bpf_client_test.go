@@ -3236,3 +3236,128 @@ func TestRetryAfterRollbackReplacesFilterKernel(t *testing.T) {
 		"each hook must run the retry's program")
 	assert.Zero(t, watcher.detaches)
 }
+
+// In strict mode a pod that was open before a binary-change reload stays open, per direction (#827).
+func TestRecoverBPFState_RecordsOpenPodsBeforeReload(t *testing.T) {
+	const absent = -1
+	type old struct{ ingress, egress int }
+	tests := []struct {
+		name                    string
+		mode                    string
+		updateIngress           bool
+		updateEgress            bool
+		old                     old
+		readErr                 error
+		wantIngress, wantEgress bool
+		wantReads               int
+	}{
+		{name: "strict, ingress open", mode: "strict", updateIngress: true, old: old{DEFAULT_ALLOW, absent}, wantIngress: true, wantReads: 1},
+		{name: "strict, ingress denied", mode: "strict", updateIngress: true, old: old{DEFAULT_DENY, absent}, wantReads: 1},
+		{name: "strict, ingress policies applied", mode: "strict", updateIngress: true, old: old{POLICIES_APPLIED, absent}, wantReads: 1},
+		{name: "strict, egress open", mode: "strict", updateEgress: true, old: old{absent, DEFAULT_ALLOW}, wantEgress: true, wantReads: 1},
+		{name: "strict, ingress open and egress denied", mode: "strict", updateIngress: true, updateEgress: true, old: old{DEFAULT_ALLOW, DEFAULT_DENY}, wantIngress: true, wantReads: 2},
+		{name: "strict, ingress denied and egress open", mode: "strict", updateIngress: true, updateEgress: true, old: old{DEFAULT_DENY, DEFAULT_ALLOW}, wantEgress: true, wantReads: 2},
+		{name: "strict, only the changed direction is read", mode: "strict", updateIngress: true, old: old{DEFAULT_ALLOW, DEFAULT_ALLOW}, wantIngress: true, wantReads: 1},
+		{name: "strict, read fails", mode: "strict", updateIngress: true, old: old{DEFAULT_ALLOW, absent}, readErr: errors.New("ENOENT"), wantReads: 1},
+		{name: "strict, pod_state map missing", mode: "strict", updateIngress: true, old: old{absent, absent}},
+		{name: "standard, ingress open", mode: "standard", updateIngress: true, old: old{DEFAULT_ALLOW, absent}},
+		{name: "standard, ingress denied", mode: "standard", updateIngress: true, old: old{DEFAULT_DENY, absent}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+			podIdentifier := utils.GetPodIdentifier("web-a", "ns")
+			ingressPin := utils.GetBPFPinPathFromPodIdentifier(podIdentifier, "ingress")
+			egressPin := utils.GetBPFPinPathFromPodIdentifier(podIdentifier, "egress")
+			const ingressMapID, egressMapID = 41, 42
+			bpfData := func(progID int, mapName string, mapID uint32, state int) goelf.BpfData {
+				d := goelf.BpfData{Program: goebpfprogs.BpfProgram{ProgID: progID}, Maps: map[string]goebpfmaps.BpfMap{}}
+				if state != absent {
+					d.Maps[mapName] = goebpfmaps.BpfMap{MapID: mapID}
+				}
+				return d
+			}
+			mockSDK := mock_bpfclient.NewMockBpfSDKClient(ctrl)
+			mockSDK.EXPECT().RecoverAllBpfProgramsAndMaps().Return(map[string]goelf.BpfData{}, nil).AnyTimes()
+			mockSDK.EXPECT().GetAllBpfProgramsAndMaps().Return(map[string]goelf.BpfData{
+				ingressPin: bpfData(7, utils.TC_INGRESS_POD_STATE_MAP, ingressMapID, tt.old.ingress),
+				egressPin:  bpfData(8, utils.TC_EGRESS_POD_STATE_MAP, egressMapID, tt.old.egress),
+			}, nil)
+			mockTC := mock_tc.NewMockBpfTc(ctrl)
+			// Two veths run the pod's one program, as with replicas on a node.
+			mockTC.EXPECT().GetAllAttachedProgIds().Return(map[string]int{"eni1": 7, "eni2": 7}, map[string]int{"eni1": 8, "eni2": 8}, nil)
+			mockTC.EXPECT().CleanupQdiscs(gomock.Any(), gomock.Any()).Return(nil)
+
+			reads := 0
+			saved := readPodState
+			readPodState = func(id int) (int, error) {
+				reads++
+				if id == ingressMapID {
+					return tt.old.ingress, tt.readErr
+				}
+				require.Equal(t, egressMapID, id)
+				return tt.old.egress, tt.readErr
+			}
+			defer func() { readPodState = saved }()
+
+			c := NewMockBpfClient()
+			c.networkPolicyMode = tt.mode
+			c.probeGlobalMaps = map[string]goebpfmaps.BpfMap{}
+			_, _, _, _, _, err := c.recoverBPFState(mockTC, mockSDK, new(sync.Map), c.globalMaps, tt.updateIngress, tt.updateEgress, false)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantIngress, c.openIngressPodIdentifiers[podIdentifier], "ingress")
+			assert.Equal(t, tt.wantEgress, c.openEgressPodIdentifiers[podIdentifier], "egress")
+			assert.Equal(t, tt.wantReads, reads)
+		})
+	}
+}
+
+// ReAttachEbpfProbes writes DEFAULT_ALLOW to the directions that were open and the mode default to the rest.
+func TestReAttachEbpfProbes_KeepsOpenDirections(t *testing.T) {
+	tests := []struct {
+		name                    string
+		mode                    string
+		openIngress, openEgress bool
+		wantIngress, wantEgress int
+	}{
+		{"strict, none open", "strict", false, false, DEFAULT_DENY, DEFAULT_DENY},
+		{"strict, ingress open", "strict", true, false, DEFAULT_ALLOW, DEFAULT_DENY},
+		{"strict, egress open", "strict", false, true, DEFAULT_DENY, DEFAULT_ALLOW},
+		{"strict, both open", "strict", true, true, DEFAULT_ALLOW, DEFAULT_ALLOW},
+		{"standard, none open", "standard", false, false, DEFAULT_ALLOW, DEFAULT_ALLOW},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, _ := newRaceTestBpfClient(t)
+			client.networkPolicyMode = tt.mode
+			podIdentifier := utils.GetPodIdentifier("ds-a", "ns")
+			client.interfaceNametoIngressPinPath = map[string]string{"eni1": utils.GetBPFPinPathFromPodIdentifier(podIdentifier, "ingress")}
+			client.interfaceNametoEgressPinPath = map[string]string{"eni1": utils.GetBPFPinPathFromPodIdentifier(podIdentifier, "egress")}
+			client.openIngressPodIdentifiers = map[string]bool{podIdentifier: tt.openIngress}
+			client.openEgressPodIdentifiers = map[string]bool{podIdentifier: tt.openEgress}
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+			client.bpfSDKClient = mock_bpfclient.NewMockBpfSDKClient(ctrl)
+			client.bpfTCClient = mock_tc.NewMockBpfTc(ctrl)
+			client.bpfSDKClient.(*mock_bpfclient.MockBpfSDKClient).EXPECT().LoadBpfFile(gomock.Any(), podIdentifier).Return(map[string]goelf.BpfData{}, nil, errors.New("skip")).AnyTimes()
+
+			var gotIngress, gotEgress = -1, -1
+			saved := updatePodState
+			updatePodState = func(_ *bpfClient, _ string, key, state int, ingress, egress bool) error {
+				if key == POD_STATE_MAP_KEY && ingress {
+					gotIngress = state
+				}
+				if key == POD_STATE_MAP_KEY && egress {
+					gotEgress = state
+				}
+				return nil
+			}
+			defer func() { updatePodState = saved }()
+
+			require.NoError(t, client.ReAttachEbpfProbes())
+			assert.Equal(t, tt.wantIngress, gotIngress, "ingress")
+			assert.Equal(t, tt.wantEgress, gotEgress, "egress")
+		})
+	}
+}

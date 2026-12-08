@@ -485,6 +485,9 @@ type bpfClient struct {
 	interfaceNametoIngressPinPath map[string]string
 	// This is only updated and used for probe binary updates during initialization
 	interfaceNametoEgressPinPath map[string]string
+	// Pods that were DEFAULT_ALLOW before a strict-mode reload, per direction.
+	openIngressPodIdentifiers map[string]bool
+	openEgressPodIdentifiers  map[string]bool
 	// network policy mode
 	networkPolicyMode string
 	// multi nic enabled flag
@@ -785,10 +788,36 @@ func (l *bpfClient) recoverBPFState(bpfTCClient tc.BpfTc, eBPFSDKClient goelf.Bp
 				interfaceNametoEgressPinPath[interfaceName] = pinPath
 			}
 		}
+		// The reload replaces the pod_state maps, so record the open pods first.
+		if utils.IsStrictMode(l.networkPolicyMode) {
+			l.openIngressPodIdentifiers = l.openPodIdentifiers(bpfState, interfaceNametoIngressPinPath, utils.TC_INGRESS_POD_STATE_MAP)
+			l.openEgressPodIdentifiers = l.openPodIdentifiers(bpfState, interfaceNametoEgressPinPath, utils.TC_EGRESS_POD_STATE_MAP)
+		}
 		log().Info("Collected all data for reattaching probes")
 	}
 
 	return isConntrackMapPresent, isPolicyEventsMapPresent, eventsMapFD, interfaceNametoIngressPinPath, interfaceNametoEgressPinPath, nil
+}
+
+// openPodIdentifiers returns the pods in pinPaths whose pod_state is DEFAULT_ALLOW.
+func (l *bpfClient) openPodIdentifiers(bpfState map[string]goelf.BpfData, pinPaths map[string]string, podStateMapName string) map[string]bool {
+	open := make(map[string]bool)
+	for _, pinPath := range pinPaths {
+		podIdentifier, _ := utils.GetPodIdentifierFromBPFPinPath(pinPath)
+		podStateMap, ok := bpfState[pinPath].Maps[podStateMapName]
+		if _, done := open[podIdentifier]; done || !ok || podStateMap.MapID == 0 {
+			continue
+		}
+		state, err := readPodState(int(podStateMap.MapID))
+		if err != nil {
+			log().Errorf("Failed to read %s for podIdentifier %s, using the mode default: %v", podStateMapName, podIdentifier, err)
+			sdkAPIErr.WithLabelValues("readPodState").Inc()
+			open[podIdentifier] = false
+			continue
+		}
+		open[podIdentifier] = state == DEFAULT_ALLOW
+	}
+	return open
 }
 
 func (l *bpfClient) ReAttachEbpfProbes() error {
@@ -814,7 +843,7 @@ func (l *bpfClient) ReAttachEbpfProbes() error {
 			}
 		}
 		log().Infof("Updating ingress_pod_state map for podIdentifier: %s, networkPolicyMode: %s", podIdentifier, l.networkPolicyMode)
-		err = l.UpdatePodStateEbpfMaps(podIdentifier, POD_STATE_MAP_KEY, state, true, false)
+		err = updatePodState(l, podIdentifier, POD_STATE_MAP_KEY, reattachState(state, l.openIngressPodIdentifiers[podIdentifier]), true, false)
 		if err != nil {
 			log().Errorf("Map update(s) failed for podIdentifier %s error: %v", podIdentifier, err)
 		}
@@ -839,7 +868,7 @@ func (l *bpfClient) ReAttachEbpfProbes() error {
 		}
 
 		log().Infof("Updating egress_pod_state map for podIdentifier: %s, networkPolicyMode: %s", podIdentifier, l.networkPolicyMode)
-		err = l.UpdatePodStateEbpfMaps(podIdentifier, POD_STATE_MAP_KEY, state, false, true)
+		err = updatePodState(l, podIdentifier, POD_STATE_MAP_KEY, reattachState(state, l.openEgressPodIdentifiers[podIdentifier]), false, true)
 		if err != nil {
 			log().Errorf("Map update(s) failed for podIdentifier %s error: %v", podIdentifier, err)
 		}
@@ -850,6 +879,17 @@ func (l *bpfClient) ReAttachEbpfProbes() error {
 		}
 	}
 	return nil
+}
+
+// updatePodState is a variable so tests can observe the state ReAttachEbpfProbes writes.
+var updatePodState = (*bpfClient).UpdatePodStateEbpfMaps
+
+// reattachState keeps a pod that was open (DEFAULT_ALLOW) before the reload open.
+func reattachState(modeDefault int, wasOpen bool) int {
+	if wasOpen {
+		return DEFAULT_ALLOW
+	}
+	return modeDefault
 }
 
 func (l *bpfClient) GetNetworkPolicyMode() string {
@@ -1242,6 +1282,14 @@ const ctDenyProbePinPrefix = "CTDENYPROBE"
 // closeFD closes a file descriptor the agent opened through a load. A variable
 // so that tests don't close real descriptors.
 var closeFD = unix.Close
+
+// readPodState returns the POD_STATE_MAP_KEY value of the pod_state map with the given ID.
+// A variable so that tests don't need a kernel map.
+var readPodState = func(mapID int) (int, error) {
+	key, value := uint32(POD_STATE_MAP_KEY), pod_state{}
+	err := goebpfmaps.GetMapEntryByID(uintptr(unsafe.Pointer(&key)), uintptr(unsafe.Pointer(&value)), mapID)
+	return int(value.state), err
+}
 
 // chooseIngressBinary returns the ingress binary to use for this run. It is
 // the ct-deny binary if the kernel has the nf_conntrack kfuncs it calls and a
